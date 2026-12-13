@@ -49,14 +49,37 @@ Finally, I bought a lifetime license with live traffic ages ago. No, I don't wan
 | `-R`, `--native-res` | `classes6.dex`: raises `LowGL`'s 1080px render-surface cap to 32767 (both call sites), so the map renders at true device resolution instead of being upscaled on screens with a >1080px shorter side. |
 | `-T CURVE`, `--turn-ease CURVE` | `libsygic.so`: Smooth the navigation-follow camera rotation. `CViewCamera::UpdateRotation`'s hardcoded interpolation curve (originally always Linear) becomes selectable — `linear`, `accelerate`, `decelerate`, `accel_decel`, `bounce` |
 | `-N`, `--no-startup-promo` | `classes2.dex`: Disable the startup webview promo dialog by forcing `ModalManagerImpl.checkShowPromoDialog()` onto its own "nothing to show" path. That check has no license/premium gate at all, so it nags lifetime/premium accounts exactly like free ones. |
+| `-P`, `--no-trackers` | Disable the bundled tracking/data-collection SDKs — see [No trackers](#no-trackers--p) below. Included in `--all`. |
+| `-U`, `--no-fcd-upload` | `com.sygic.traffic`: stubs `TrafficDataSDKCommon.initialize()`, so Sygic's own floating-car-data collector never starts. It otherwise uploads your GPS trace plus cell IDs, signal levels and Wi-Fi BSSIDs/SSIDs (to an Azure Service Bus), subject to the in-app FCD consent. Live traffic *download* is unaffected. **Not included in `--all`.** |
 | `-S DIR`, `--skins DIR` | Splices in any `.xml`/`.json` files under `DIR/assets/res/skin/` that differ from the originals — e.g. hand-edited night-mode map color tables. Defaults to `./skin_override` (see `extract_skins.py` below) and is applied automatically whenever that directory exists; pass `-S` explicitly only to point elsewhere. |
 | `-L`, `--debug-licenses` | `classes6.dex`: makes `SettingItemsManager.J()` return its built "Licenses" debug-menu folder instead of discarding it (dead code, no flag gate). Requires `-D`. **Not included in `--all`** — the screen it exposes is permanently empty (unfinished ViewModel stub), so it's not actually useful. |
-| `--all` | Apply all patches: `-F -D -R -N -T decelerate` |
+| `--all` | Apply all patches: `-F -D -R -N -P -T decelerate` |
 | `-v`, `--verbose` | Print the full external commands (`java`, `zipalign`, `apksigner`) as they run. Off by default. |
 
 Every patch verifies its target before writing anything, so a version mismatch fails safely instead of producing a broken build. Each one also searches fresh for whatever stays stable across versions (surrounding bytes, a field name, a debug string, which `classesN.dex` a class actually lives in) rather than trusting a fixed offset or path — but only applies the fix when that search is unambiguous.
 
 If a target still can't be found, it's not fatal: run from a terminal, you're asked whether to skip just that patch and continue.
+
+### No trackers (`-P`)
+
+Sygic ships a pile of third-party tracking and data-collection SDKs. `-P` switches them off without touching anything the app needs to work:
+
+| What | How it's disabled |
+|---|---|
+| **CellRebel** — crowdsourced network measurement (background speed/video tests via Ookla, public-IP lookups) | `CRMeasurementSDK.init()`/`startMeasuring()` stubbed |
+| **umlaut / P3 Crowd SDK** (`sdk.network.CrowdSDK`, `hive.p3crowd.com`) — same idea, plus starts itself at boot | `CrowdSDK.init()` stubbed, its boot/app-update receivers disabled in the manifest |
+| **Singular** — install attribution / marketing analytics | `SingularManagerImpl.singularStaticInit()` returns false, so the manager stays stopped |
+| **Exponea / Bloomreach** — marketing customer-data platform (`sygic-api.infinario.com`) | `Exponea.init()` stubbed; every Exponea call the app makes is a guarded no-op afterwards |
+| **Firebase Analytics, Crashlytics, Performance, Sessions** | Google's own manifest opt-out flags (`firebase_analytics_collection_deactivated`, …); `setCrashlyticsCollectionEnabled()` stubbed so the app can't turn Crashlytics back on |
+| **Facebook SDK** — auto-logs installs/app opens to `graph.facebook.com` on startup | Facebook's own manifest flags: `AutoInitEnabled`, `AutoLogAppEventsEnabled`, `AdvertiserIDCollectionEnabled` = false. Facebook *login* still works. |
+
+Sygic's own floating-car-data collector isn't part of `-P` — it's first-party and feeds Sygic's live traffic, so it has its own switch, `-U`.
+
+Deliberately left alone: **AdMob** (Sygic only initializes it once the license has expired, so it's already dormant on a valid license — and forcing it off would strip ads from free users, i.e. a monetization change), and **FCM / Remote Config / Firebase Installations** (push messages and the server-side feature flags the app needs). SDKs a given version doesn't ship (CellRebel and Singular first appear in 26.6.x) are reported as "not in this version" and skipped.
+
+Code stubs are an early `return` injected at the top of each entry point (the original body stays behind it); manifest changes are made directly in the binary `AndroidManifest.xml`, so no apktool round-trip and `resources.arsc` stays untouched.
+
+> **APatch module users:** the bind-mount keeps your existing app data, so measurement jobs an *unpatched* install already scheduled can survive. Clear Sygic's app data once after switching (you'll need to log in and re-download maps).
 
 ## Requirements
 

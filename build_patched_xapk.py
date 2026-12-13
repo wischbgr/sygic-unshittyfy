@@ -451,6 +451,448 @@ def _patch_promo_switch_case(body):
 
 
 # ---------------------------------------------------------------------------
+# --no-trackers -- derived against 26.7.2-123554
+# ---------------------------------------------------------------------------
+#
+# Two halves:
+#   1. smali: an early return injected at the top of each tracking SDK's
+#      entry point, so it never initializes/starts. The original body stays
+#      in place behind the return (dead code -- the verifier accepts it), so
+#      every anchor below still matches on an already-patched build and the
+#      "already patched" check is just "does the body start with the stub".
+#   2. AndroidManifest.xml (binary AXML): the SDK vendors' own documented
+#      opt-out <meta-data> flags, for SDKs that start themselves from a
+#      ContentProvider/registrar before any app code runs (Firebase, Facebook)
+#      -- plus android:enabled="false" on the P3 SDK's boot receivers.
+#
+# Deliberately NOT touched:
+#   - AdMob: Sygic only initializes it when GoogleAdsManager.meetsConditions()
+#     says the license is expired -- i.e. it's already dormant on any valid
+#     license, and forcing it off would strip ads from free users, which is a
+#     monetization change (see README: patches never touch that).
+#   - FCM / Firebase Installations / Remote Config: push messages and the
+#     server-side feature flags the app needs to behave normally.
+
+# Stubs located by class path. Public SDK API names survive R8 (consumer
+# keep rules), so these are stable; the parameter types that are R8-renamed
+# (e.g. kotlin Function1 -> kotlin/jvm/functions/k) are wildcarded.
+# (rel_path, header, body_contains, expect, kind, desc). body_contains, if
+# set, additionally requires that string inside the method body.
+# expect: exact number of methods that must match, or "all" (>= 1, stub every
+# overload -- for overload sets where stubbing all of them is the intent).
+NO_TRACKERS_CLASS_STUBS = [
+    ("com/cellrebel/sdk/CRMeasurementSDK.smali",
+     r"public static init\(Landroid/content/Context;[^)]*\)V", None, "all", "void",
+     "CellRebel CRMeasurementSDK.init() -> no-op (crowdsourced speed/coverage measurements)"),
+    ("com/cellrebel/sdk/CRMeasurementSDK.smali",
+     r"public static startMeasuring\(Landroid/content/Context;[^)]*\)V", None, "all", "void",
+     "CellRebel CRMeasurementSDK.startMeasuring() -> no-op"),
+    ("sdk/network/CrowdSDK.smali",
+     r"public final init\(Landroid/content/Context;[^)]*\)V", None, 1, "void",
+     "umlaut/P3 CrowdSDK.init() -> no-op (crowdsourced network measurements)"),
+    # The init overload that does the real work changed between Exponea SDK
+    # majors -- (Context, ExponeaConfiguration) in 4.x (26.4.2), (Context,
+    # ExponeaConfiguration, CustomerIdentity) in 5.x (26.7.2), with the other
+    # overloads delegating to it -- so key on its own log line instead.
+    ("com/exponea/sdk/Exponea.smali",
+     r"public final [^\n]*init\(Landroid/content/Context;Lcom/exponea/sdk/models/ExponeaConfiguration;[^)]*\)V",
+     "Initializing Exponea SDK version", 1, "void",
+     "Exponea/Bloomreach Exponea.init() -> no-op (marketing CDP)"),
+    ("com/google/firebase/crashlytics/FirebaseCrashlytics.smali",
+     r"public setCrashlyticsCollectionEnabled\((?:Z|Ljava/lang/Boolean;)\)V", None, "all", "void",
+     "FirebaseCrashlytics.setCrashlyticsCollectionEnabled() -> ignored (manifest default: off)"),
+]
+
+# --no-fcd-upload: Sygic's own floating-car-data collector (com.sygic.traffic),
+# kept separate from --no-trackers since it's first-party and what Sygic's
+# live traffic is computed from. It uploads the GPS trace plus cell IDs,
+# signal levels and Wi-Fi BSSIDs/SSIDs to an Azure Service Bus, subject to
+# the in-app FCD consent (FcdServiceManager passes it via setUserConsent()).
+# Stubbing initialize() leaves fcdInstance null, which every other
+# TrafficDataSDK entry point (consent get/set, stop) already null-checks.
+# Live traffic *download* is a separate service and keeps working.
+NO_FCD_CLASS_STUBS = [
+    ("com/sygic/traffic/TrafficDataSDKCommon.smali",
+     r"public static initialize\(Landroid/content/Context;Lcom/sygic/traffic/Configuration;\)V", None, 1, "void",
+     "Sygic TrafficDataSDK.initialize() -> no-op (FCD: GPS/cell/Wi-Fi upload)"),
+]
+
+# Stubs located by a debug-log string inside the method -- for wrappers whose
+# class is R8-renamed. (needle, sdk_package, header, expect, kind, desc);
+# header must also match, as a sanity check on the method's shape.
+NO_TRACKERS_STRING_STUBS = [
+    # SingularManagerImpl.singularStaticInit(): returning false leaves the
+    # manager in STOPPED, and every Singular event/login path checks for
+    # STARTED first. The Singular SDK has no self-starting component.
+    ("singularStaticInit()", "com/singular/sdk/", r"[^\n]*\(\)Z", 1, "false",
+     "SingularManagerImpl.singularStaticInit() -> false (attribution/marketing analytics)"),
+]
+
+# SDKs come and go between app versions (CellRebel first shipped in 26.6.x).
+# For a removal patch, an SDK that isn't in the APK at all is "nothing to
+# do", not a failure -- only an SDK that IS there but no longer matches the
+# expected shape should fail (and offer to skip).
+
+
+def _sdk_present(base_path, dex_names, package_or_class):
+    """Whether any classes*.dex even mentions this class/package descriptor."""
+    needle = ("L" + package_or_class).encode()
+    with zipfile.ZipFile(base_path) as zf:
+        return any(needle in zf.read(n) for n in dex_names)
+
+_STUB_CODE = {
+    "void": "    return-void\n\n",
+    "false": "    const/4 v0, 0x0\n\n    return v0\n\n",
+}
+
+
+def _code_start(body):
+    """Offset of the first instruction in a method body: skips the blank
+    lines, .param blocks and .annotation blocks baksmali always emits ahead
+    of the code -- so the stub lands where baksmali will print it again on a
+    re-decompile, which is what makes the already-patched check work."""
+    lines = body.splitlines(keepends=True)
+    pos = i = 0
+    def take():
+        nonlocal pos, i
+        pos += len(lines[i])
+        i += 1
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s:
+            take()
+        elif s.startswith(".annotation "):
+            while i < len(lines) and lines[i].rstrip("\n") != "    .end annotation":
+                take()
+            if i < len(lines):
+                take()
+        elif s.startswith(".param "):
+            take()
+            while i < len(lines) and (lines[i].startswith("        ") or not lines[i].strip()):
+                take()
+            if i < len(lines) and lines[i].strip() == ".end param":
+                take()
+        else:
+            break
+    return pos
+
+
+def stub_smali_methods(path, header, expect, kind, desc, body_contains=None):
+    """Inject an early return at the top of each method in `path` whose
+    `.method` line matches `header` (and, if given, whose body contains
+    `body_contains`). Keeps the original body behind it -- see above."""
+    with open(path, "r") as f:
+        content = f.read()
+    method_re = re.compile(rf"^\.method {header}\n    \.registers (\d+)\n(.*?)^\.end method$",
+                           re.MULTILINE | re.DOTALL)
+    stub = _STUB_CODE[kind]
+    matches = [m for m in method_re.finditer(content)
+               if body_contains is None or body_contains in m.group(2)]
+    if not matches or (expect != "all" and len(matches) != expect):
+        patch_fail(f"Expected {expect} method(s) matching '{header}' for '{desc}', found {len(matches)} -- "
+                   f"app version likely doesn't match what this script was derived against.")
+    todo = []
+    for m in matches:
+        at = m.start(2) + _code_start(m.group(2))
+        if not content.startswith(stub, at):
+            todo.append((m, at))
+    if not todo:
+        info(f"Already patched: {desc}", indent=1)
+        return
+    if kind != "void" and any(int(m.group(1)) < 1 for m, _at in todo):
+        patch_fail(f"Method for '{desc}' has no register to return a value in -- unexpected shape.")
+    for _m, at in reversed(todo):  # back to front, so earlier offsets stay valid
+        content = content[:at] + stub + content[at:]
+    with open(path, "w") as f:
+        f.write(content)
+    n = f" ({len(matches)} overloads)" if len(matches) > 1 else ""
+    ok(f"Patched: {desc}{n}")
+
+
+def _smali_files_containing(root, needle):
+    hits = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fname in filenames:
+            if fname.endswith(".smali"):
+                path = os.path.join(dirpath, fname)
+                with open(path, "r") as f:
+                    if needle in f.read():
+                        hits.append(path)
+    return hits
+
+
+def patch_string_stub(root, needle, header, expect, kind, desc):
+    hits = _smali_files_containing(root, needle)
+    if len(hits) != 1:
+        patch_fail(f"Expected exactly 1 smali file containing '{needle}' for '{desc}', found {len(hits)} -- "
+                   f"app version likely doesn't match what this script was derived against.")
+    stub_smali_methods(hits[0], header, expect, kind, desc, body_contains=needle)
+
+
+# Manifest <meta-data> opt-outs (name, boolean value, description). Each is the
+# vendor's own documented switch, read from ApplicationInfo.metaData.
+NO_TRACKERS_META_DATA = [
+    ("firebase_analytics_collection_deactivated", True,
+     "Firebase/Google Analytics permanently deactivated"),
+    ("google_analytics_adid_collection_enabled", False,
+     "Google Analytics advertising-ID collection off"),
+    ("firebase_crashlytics_collection_enabled", False,
+     "Firebase Crashlytics reporting off"),
+    ("firebase_performance_collection_deactivated", True,
+     "Firebase Performance Monitoring permanently deactivated"),
+    ("firebase_sessions_enabled", False,
+     "Firebase Sessions off"),
+    ("com.facebook.sdk.AutoInitEnabled", False,
+     "Facebook SDK auto-init off (no Graph calls until an explicit Facebook login)"),
+    ("com.facebook.sdk.AutoLogAppEventsEnabled", False,
+     "Facebook App Events auto-logging off (install/app-open reports)"),
+    ("com.facebook.sdk.AdvertiserIDCollectionEnabled", False,
+     "Facebook advertising-ID collection off"),
+]
+
+# Components that start an SDK on their own, without the app's code: set
+# android:enabled="false". (Only receivers the system alone sends to -- never
+# services the app schedules jobs/work for, which would throw if disabled.)
+NO_TRACKERS_DISABLED_COMPONENTS = [
+    ("receiver", "sdk.network.platform.receivers.BootCompletedReceiver",
+     "umlaut/P3 CrowdSDK boot receiver disabled"),
+    ("receiver", "sdk.network.platform.receivers.PackageReplacedReceiver",
+     "umlaut/P3 CrowdSDK app-update receiver disabled"),
+]
+
+
+class AxmlManifest:
+    """Minimal editor for a compiled (binary AXML) AndroidManifest.xml --
+    just enough to set/add boolean attributes and add <meta-data> children
+    of <application>. No apktool round-trip, so resources.arsc and every
+    other part of the APK stay byte-identical.
+
+    New strings are appended to the end of the string pool, so every
+    existing string reference stays valid; attribute *names* must already
+    be in the resource-ID map (they always are for name/value/enabled in a
+    manifest that uses <meta-data> and android:enabled anywhere)."""
+
+    RES_ANDROID_NAME = 0x01010003
+    RES_ANDROID_ENABLED = 0x0101000e
+    RES_ANDROID_VALUE = 0x01010024
+    _START_ELEMENT = 0x0102
+    _END_ELEMENT = 0x0103
+    _TYPE_STRING = 0x03
+    _TYPE_BOOLEAN = 0x12
+    _ATTR_SIZE = 20
+
+    def __init__(self, data):
+        rtype, rhs, size = struct.unpack_from("<HHI", data, 0)
+        if rtype != 0x0003 or size != len(data):
+            patch_fail("AndroidManifest.xml isn't a well-formed binary XML document.")
+        off = rhs
+        ptype, phs, psize = struct.unpack_from("<HHI", data, off)
+        if ptype != 0x0001:
+            patch_fail("AndroidManifest.xml: expected the string pool as the first chunk.")
+        count, style_count, self.pool_flags, strings_start, _ = struct.unpack_from("<IIIII", data, off + 8)
+        if style_count:
+            patch_fail("AndroidManifest.xml string pool has styled strings -- unsupported.")
+        self.utf8 = bool(self.pool_flags & 0x100)
+        offsets = struct.unpack_from(f"<{count}I", data, off + phs)
+        self.strings = [self._read_string(data, off + strings_start + o) for o in offsets]
+        off += psize
+        self.resmap = []
+        self.chunks = []
+        while off < size:
+            ctype, _chs, csize = struct.unpack_from("<HHI", data, off)
+            if ctype == 0x0180:
+                self.resmap = list(struct.unpack_from(f"<{(csize - 8) // 4}I", data, off + 8))
+            self.chunks.append(bytearray(data[off:off + csize]))
+            off += csize
+
+    def _read_string(self, data, p):
+        if self.utf8:
+            def ln(p):
+                n = data[p]
+                return ((n & 0x7f) << 8 | data[p + 1], p + 2) if n & 0x80 else (n, p + 1)
+            _, p = ln(p)
+            nbytes, p = ln(p)
+            return data[p:p + nbytes].decode("utf-8")
+        n = struct.unpack_from("<H", data, p)[0]
+        p += 2
+        if n & 0x8000:
+            n = ((n & 0x7fff) << 16) | struct.unpack_from("<H", data, p)[0]
+            p += 2
+        return data[p:p + 2 * n].decode("utf-16le")
+
+    def _encode_string(self, s):
+        if self.utf8:
+            b = s.encode("utf-8")
+            def ln(n):
+                return bytes([n]) if n < 0x80 else bytes([(n >> 8) | 0x80, n & 0xff])
+            return ln(len(s.encode("utf-16le")) // 2) + ln(len(b)) + b + b"\0"
+        u = s.encode("utf-16le")
+        n = len(u) // 2
+        hdr = struct.pack("<H", n) if n < 0x8000 else struct.pack("<HH", (n >> 16) | 0x8000, n & 0xffff)
+        return hdr + u + b"\0\0"
+
+    def to_bytes(self):
+        blob = bytearray()
+        offsets = []
+        for s in self.strings:
+            offsets.append(len(blob))
+            blob += self._encode_string(s)
+        blob += b"\0" * (-len(blob) % 4)
+        strings_start = 28 + 4 * len(self.strings)
+        # Appending breaks any sort order -- drop the SORTED flag (0x1).
+        pool = struct.pack("<HHIIIIII", 0x0001, 28, strings_start + len(blob), len(self.strings), 0,
+                           self.pool_flags & ~0x1, strings_start, 0)
+        pool += struct.pack(f"<{len(offsets)}I", *offsets) + blob
+        body = pool + b"".join(self.chunks)
+        return struct.pack("<HHI", 0x0003, 8, 8 + len(body)) + body
+
+    def _string_index(self, s):
+        try:
+            return self.strings.index(s, len(self.resmap))  # never alias an attribute-name slot
+        except ValueError:
+            self.strings.append(s)
+            return len(self.strings) - 1
+
+    def _attr_name_index(self, resid):
+        for i, r in enumerate(self.resmap):
+            if r == resid:
+                return i
+        patch_fail(f"AndroidManifest.xml: attribute 0x{resid:08x} isn't in the resource map -- unexpected shape.")
+
+    def _attrs(self, chunk):
+        """[(byte offset in chunk, name string idx, resid, dataType, data)]"""
+        start, asize, count = struct.unpack_from("<HHH", chunk, 24)
+        out = []
+        for i in range(count):
+            p = 16 + start + i * asize
+            _ns, name, _raw, _sz, _r0, dtype, dval = struct.unpack_from("<IIIHBBI", chunk, p)
+            resid = self.resmap[name] if name < len(self.resmap) else 0
+            out.append((p, name, resid, dtype, dval))
+        return out
+
+    def _android_name(self, chunk):
+        for _p, _n, resid, dtype, dval in self._attrs(chunk):
+            if resid == self.RES_ANDROID_NAME and dtype == self._TYPE_STRING:
+                return self.strings[dval]
+        return None
+
+    def _elements(self):
+        """[(chunk index, depth, tag)] for every start element."""
+        out, depth = [], 0
+        for i, c in enumerate(self.chunks):
+            ctype = struct.unpack_from("<H", c, 0)[0]
+            if ctype == self._START_ELEMENT:
+                out.append((i, depth, self.strings[struct.unpack_from("<I", c, 20)[0]]))
+                depth += 1
+            elif ctype == self._END_ELEMENT:
+                depth -= 1
+        return out
+
+    def _application(self):
+        apps = [(i, d) for i, d, tag in self._elements() if tag == "application"]
+        if len(apps) != 1:
+            patch_fail(f"AndroidManifest.xml: expected exactly one <application>, found {len(apps)}.")
+        return apps[0]
+
+    def _android_ns(self, chunk):
+        for p, _n, resid, _t, _v in self._attrs(chunk):
+            if resid == self.RES_ANDROID_NAME:
+                return struct.unpack_from("<I", chunk, p)[0]
+        patch_fail("AndroidManifest.xml: <application> has no android:name to take the namespace from.")
+
+    def _set_bool_attr(self, idx, resid, value):
+        """Returns False if it already had that value, True if changed/added."""
+        chunk = self.chunks[idx]
+        want = 0xffffffff if value else 0
+        attrs = self._attrs(chunk)
+        for p, _n, r, dtype, dval in attrs:
+            if r == resid:
+                if dtype == self._TYPE_BOOLEAN and dval == want:
+                    return False
+                struct.pack_into("<IHBBI", chunk, p + 8, 0xffffffff, 8, 0, self._TYPE_BOOLEAN, want)
+                return True
+        # Insert, keeping attributes sorted by resource ID -- the framework's
+        # attribute lookup walks them in that order and assumes it.
+        start, asize, count, id_i, class_i, style_i = struct.unpack_from("<HHHHHH", chunk, 24)
+        if asize != self._ATTR_SIZE:
+            patch_fail(f"AndroidManifest.xml: unexpected attribute size {asize}.")
+        pos = next((k for k, a in enumerate(attrs) if not a[2] or a[2] > resid), len(attrs))
+        ns = self._android_ns(self.chunks[self._application()[0]])
+        new_attr = struct.pack("<IIIHBBI", ns, self._attr_name_index(resid), 0xffffffff,
+                               8, 0, self._TYPE_BOOLEAN, want)
+        at = 16 + start + pos * asize
+        chunk[at:at] = new_attr
+        bump = lambda k: k + 1 if k > pos else k  # 1-based indices, 0 = none
+        struct.pack_into("<HHHH", chunk, 28, count + 1, bump(id_i), bump(class_i), bump(style_i))
+        struct.pack_into("<I", chunk, 4, len(chunk))
+        return True
+
+    def set_meta_data_bool(self, name, value):
+        """Set (or add) <application>'s <meta-data android:name=name
+        android:value=value/>. Returns "already", "changed" or "added"."""
+        app_idx, app_depth = self._application()
+        for i, depth, tag in self._elements():
+            if tag == "meta-data" and depth == app_depth + 1 and self._android_name(self.chunks[i]) == name:
+                return "changed" if self._set_bool_attr(i, self.RES_ANDROID_VALUE, value) else "already"
+        app = self.chunks[app_idx]
+        ns = self._android_ns(app)
+        line = struct.unpack_from("<I", app, 8)[0]
+        tag_i = self._string_index("meta-data")
+        name_i = self._string_index(name)
+        attrs = (struct.pack("<IIIHBBI", ns, self._attr_name_index(self.RES_ANDROID_NAME), name_i,
+                             8, 0, self._TYPE_STRING, name_i) +
+                 struct.pack("<IIIHBBI", ns, self._attr_name_index(self.RES_ANDROID_VALUE), 0xffffffff,
+                             8, 0, self._TYPE_BOOLEAN, 0xffffffff if value else 0))
+        start = struct.pack("<HHIII", self._START_ELEMENT, 16, 36 + len(attrs), line, 0xffffffff)
+        start += struct.pack("<IIHHHHHH", 0xffffffff, tag_i, 20, self._ATTR_SIZE, 2, 0, 0, 0) + attrs
+        end = struct.pack("<HHIIIII", self._END_ELEMENT, 16, 24, line, 0xffffffff, 0xffffffff, tag_i)
+        self.chunks[app_idx + 1:app_idx + 1] = [bytearray(start), bytearray(end)]
+        return "added"
+
+    def disable_component(self, tag, name):
+        """Set android:enabled="false" on <tag android:name=name>. Returns
+        "already", "changed" or "absent" (not declared at all)."""
+        hits = [i for i, _d, t in self._elements() if t == tag and self._android_name(self.chunks[i]) == name]
+        if not hits:
+            return "absent"
+        if len(hits) != 1:
+            patch_fail(f"Expected exactly one <{tag} android:name=\"{name}\"> in AndroidManifest.xml, "
+                       f"found {len(hits)} -- app version likely doesn't match what this script was derived against.")
+        return "changed" if self._set_bool_attr(hits[0], self.RES_ANDROID_ENABLED, False) else "already"
+
+
+def patch_manifest_no_trackers(base_path, tmp):
+    with zipfile.ZipFile(base_path) as zf:
+        original = zf.read("AndroidManifest.xml")
+    doc = AxmlManifest(original)
+    for name, value, desc in NO_TRACKERS_META_DATA:
+        def op(name=name, value=value, desc=desc):
+            res = doc.set_meta_data_bool(name, value)
+            (info if res == "already" else ok)(
+                f"Already patched: {desc}" if res == "already" else f"Patched: {desc} ({name}={str(value).lower()})",
+                indent=1)
+        try_patch(op)
+    for tag, name, desc in NO_TRACKERS_DISABLED_COMPONENTS:
+        def op(tag=tag, name=name, desc=desc):
+            res = doc.disable_component(tag, name)
+            msg = {"already": f"Already patched: {desc}",
+                   "absent": f"Not in this version (nothing to do): {desc}"}.get(res, f"Patched: {desc}")
+            (ok if res == "changed" else info)(msg, indent=1)
+        try_patch(op)
+    new = doc.to_bytes()
+    if new == original:
+        return
+    # Round-trip sanity check: re-parse what we wrote before shipping it.
+    check = AxmlManifest(new)
+    if len(check.chunks) != len(doc.chunks) or check.strings != doc.strings:
+        err("AndroidManifest.xml failed to re-parse after patching -- refusing to continue.")
+    path = os.path.join(tmp, "AndroidManifest_patched.xml")
+    with open(path, "wb") as f:
+        f.write(new)
+    replace_files_in_apk(base_path, {"AndroidManifest.xml": path})
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -516,28 +958,31 @@ def _find_defining_dex(base_path, dex_names, tmp, decompiled, rel_path):
                f"({', '.join(defining)}) -- can't safely pick one.")
 
 
-def _find_dex_for_promo_dialog(base_path, dex_names, tmp, decompiled):
-    """Same idea as _find_defining_dex(), but for the promo-dialog patch,
-    which has no fixed rel_path to key on (see PROMO_DIALOG_LOG_STRING) --
-    find which classes*.dex contains that debug string instead. Dex string
-    pools aren't shared across dex files the way type references are, so a
-    plain raw-byte scan is enough here without an extra materialization
-    check."""
-    needle = PROMO_DIALOG_LOG_STRING.encode()
+def _find_dex_containing_string(base_path, dex_names, tmp, decompiled, needle, what):
+    """Same idea as _find_defining_dex(), but for patches with no fixed
+    rel_path to key on (see PROMO_DIALOG_LOG_STRING) -- find which
+    classes*.dex contains a debug string instead. Dex string pools aren't
+    shared across dex files the way type references are, so a plain
+    raw-byte scan is enough here without an extra materialization check."""
+    raw = needle.encode()
     matches = []
     with zipfile.ZipFile(base_path) as zf:
         for dex_name in dex_names:
-            if needle in zf.read(dex_name):
+            if raw in zf.read(dex_name):
                 matches.append(dex_name)
     if len(matches) == 1:
         _get_smali_root(tmp, base_path, matches[0], decompiled)
         return matches[0]
     if not matches:
-        patch_fail(f"No classes*.dex contains the checkShowPromoDialog() debug string "
-                   f"('{PROMO_DIALOG_LOG_STRING}') -- "
+        patch_fail(f"No classes*.dex contains the {what} debug string ('{needle}') -- "
                    f"app version likely doesn't match what this script was derived against.")
-    patch_fail(f"Ambiguous: the checkShowPromoDialog() debug string appears in {len(matches)} dex files "
+    patch_fail(f"Ambiguous: the {what} debug string appears in {len(matches)} dex files "
                f"({', '.join(matches)}) -- can't safely pick one.")
+
+
+def _find_dex_for_promo_dialog(base_path, dex_names, tmp, decompiled):
+    return _find_dex_containing_string(base_path, dex_names, tmp, decompiled,
+                                       PROMO_DIALOG_LOG_STRING, "checkShowPromoDialog()")
 
 
 def _debug_menu_matches_in_root(root):
@@ -881,11 +1326,18 @@ def main():
     p.add_argument("-N", "--no-startup-promo", action="store_true",
                     help="disable the startup 'buy Premium Plus' webview promo dialog "
                          "(fires regardless of license/premium status)")
+    p.add_argument("-P", "--no-trackers", action="store_true",
+                    help="disable third-party tracking/data-collection SDKs: CellRebel, umlaut/P3 Crowd, "
+                         "Singular, Exponea (code stubs) + Firebase Analytics/Crashlytics/"
+                         "Performance/Sessions and Facebook auto-init/auto-logging (manifest opt-outs)")
+    p.add_argument("-U", "--no-fcd-upload", action="store_true",
+                    help="disable Sygic's own floating-car-data collector (uploads GPS trace, cell IDs and "
+                         "Wi-Fi BSSIDs/SSIDs); live traffic download is unaffected")
     p.add_argument("-S", "--skins", default=None, metavar="DIR",
                     help="directory containing assets/res/skin/*.xml overrides "
                          f"(default: {DEFAULT_SKINS_DIR}, used automatically if it exists)")
     p.add_argument("--all", action="store_true",
-                    help="enable -F -D -R -N --turn-ease=decelerate")
+                    help="enable -F -D -R -N -P --turn-ease=decelerate")
     p.add_argument("--keep-temp", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true",
                     help="print the full external commands (java, zipalign, apksigner) as they run")
@@ -921,6 +1373,9 @@ def main():
         args.debug_menu = True
         args.native_res = True
         args.no_startup_promo = True
+        args.no_trackers = True
+        # no_fcd_upload (-U) deliberately NOT included: it's Sygic's own
+        # live-traffic probe data, kept opt-in as a separate decision.
         # debug_licenses deliberately NOT included: the screen it unlocks is
         # permanently empty (its ViewModel is an unfinished stub with no data
         # source), so there's nothing to show for it. Still available via -L
@@ -934,8 +1389,9 @@ def main():
              file=sys.stderr)
 
     if not any([args.fps_unlock, args.debug_menu, args.native_res, args.turn_ease,
-                args.debug_licenses, args.no_startup_promo, skins_available]):
-        info(f"Nothing to do -- pick at least one of -F -D -R -T -L -N -S (or --all), or run extract_skins.py "
+                args.debug_licenses, args.no_startup_promo, args.no_trackers, args.no_fcd_upload,
+                skins_available]):
+        info(f"Nothing to do -- pick at least one of -F -D -R -T -L -N -P -U -S (or --all), or run extract_skins.py "
              f"to populate ./{DEFAULT_SKINS_DIR}. Will still re-sign with the new cert if you proceed.",
              file=sys.stderr)
 
@@ -974,13 +1430,16 @@ def main():
         # defines its target, decompiled on demand (cached, so patches
         # landing in the same dex don't redundantly re-decompile it), and
         # only the dex file(s) that actually got touched are reassembled.
-        if args.debug_menu or args.native_res or args.debug_licenses or args.no_startup_promo:
+        if (args.debug_menu or args.native_res or args.debug_licenses or args.no_startup_promo
+                or args.no_trackers or args.no_fcd_upload):
             dex_names = _list_dex_entries(base_path)
             decompiled = {}
             modified_dex = set()
 
-            def dex_patch(rel_path, patch_fn, *patch_args, promo=False, debug_menu=False):
-                if promo:
+            def dex_patch(rel_path, patch_fn, *patch_args, promo=False, debug_menu=False, string=None):
+                if string:
+                    dex_name = _find_dex_containing_string(base_path, dex_names, tmp, decompiled, *string)
+                elif promo:
                     dex_name = _find_dex_for_promo_dialog(base_path, dex_names, tmp, decompiled)
                 elif debug_menu:
                     dex_name = _find_dex_for_debug_menu(base_path, dex_names, tmp, decompiled)
@@ -1019,6 +1478,27 @@ def main():
                           "SettingItemsManager.J() returns the built Licenses folder instead of null")
             if args.no_startup_promo:
                 try_patch(dex_patch, None, patch_promo_dialog, promo=True)
+            def apply_class_stubs(stubs):
+                for rel_path, header, body_contains, expect, kind, desc in stubs:
+                    if not _sdk_present(base_path, dex_names, rel_path[:-len(".smali")] + ";"):
+                        info(f"Not in this version (nothing to do): {desc}", indent=1)
+                        continue
+                    def class_stub(root, rel_path=rel_path, header=header, body_contains=body_contains,
+                                   expect=expect, kind=kind, desc=desc):
+                        stub_smali_methods(os.path.join(root, rel_path), header, expect, kind, desc,
+                                           body_contains=body_contains)
+                    try_patch(dex_patch, rel_path, class_stub)
+
+            if args.no_fcd_upload:
+                apply_class_stubs(NO_FCD_CLASS_STUBS)
+            if args.no_trackers:
+                apply_class_stubs(NO_TRACKERS_CLASS_STUBS)
+                for needle, sdk_pkg, header, expect, kind, desc in NO_TRACKERS_STRING_STUBS:
+                    if not _sdk_present(base_path, dex_names, sdk_pkg):
+                        info(f"Not in this version (nothing to do): {desc}", indent=1)
+                        continue
+                    try_patch(dex_patch, None, patch_string_stub, needle, header, expect, kind, desc,
+                              string=(needle, desc))
 
             for dex_name in sorted(modified_dex):
                 step(f"Reassembling {dex_name}")
@@ -1028,6 +1508,11 @@ def main():
                 with open(new_dex_path, "rb") as f:
                     new_dex_bytes = f.read()
                 replace_dex_in_apk(base_path, dex_name, new_dex_bytes)
+
+        # --- binary AndroidManifest.xml (base apk) ---
+        if args.no_trackers:
+            step("Patching AndroidManifest.xml (tracker opt-outs)")
+            patch_manifest_no_trackers(base_path, tmp)
 
         # --- skin files (base apk, assets/res/skin/*) ---
         if skins_available:
