@@ -254,9 +254,19 @@ DEBUG_MENU_PATTERN = re.compile(
 )
 DEBUG_MENU_REPL = r"\1nop"
 
-NATIVE_RES_SMALI_FILE_1 = "com/sygic/sdk/low/LowGL$ViewScaling.smali"
-NATIVE_RES_OLD_1 = "    const/16 p2, 0x438"
-NATIVE_RES_NEW_1 = "    const/16 p2, 0x7fff"
+# The ViewScaling 1080px cap has lived in two places so far:
+#   <= 26.6.2: inline in the LowGL$ViewScaling(IIF) constructor (const/16 p2, 0x438)
+#   >= 26.7.2: refactored into a top-level com.sygic.sdk.map.ViewScaling, with
+#              the cap check pulled out into ViewScaling$Companion.computeScale(II)
+#              (const/16 p1, 0x438) -- same min(w,h) > 1080 -> 1080/min logic.
+# Exactly one of these must be defined in the APK; which one decides the file
+# to patch. Register is matched, not hardcoded (it differs between the two).
+NATIVE_RES_SMALI_FILES_1 = (
+    "com/sygic/sdk/low/LowGL$ViewScaling.smali",
+    "com/sygic/sdk/map/ViewScaling$Companion.smali",
+)
+NATIVE_RES_PATTERN_1 = re.compile(r"    const/16 ([pv]\d+), 0x438\n")
+NATIVE_RES_REPL_1 = r"    const/16 \1, 0x7fff\n"
 
 NATIVE_RES_SMALI_FILE_2 = "com/sygic/sdk/low/gl/GlSurfaceListenerFactory$GlSurfaceHolderCallback.smali"
 # Which register holds the 0x438 (1080) cap literal isn't stable across
@@ -353,18 +363,91 @@ def patch_promo_dialog(root):
                    f"but not in the expected method shape -- "
                    f"app version likely doesn't match what this script was derived against.")
     head, body, tail = m.group(1), m.group(2), m.group(3)
-    if body.startswith("goto/16 :"):
-        info("Already patched: startup promo webview dialog disabled", indent=1)
-        return
-    labels = re.findall(r"^    :(\w+)$", body, re.MULTILINE)
-    if not labels:
-        patch_fail("No labels found in checkShowPromoDialog() -- "
-                   "app version likely doesn't match what this script was derived against.")
-    target = labels[-1]
-    new_content = content[:m.start()] + head + f"goto/16 :{target}\n\n" + body + tail + content[m.end():]
+    if PROMO_SWITCH_RE.search(body):
+        new_body, target = _patch_promo_switch_case(body)
+        if new_body is None:
+            info("Already patched: startup promo webview dialog disabled", indent=1)
+            return
+    else:
+        if body.startswith("goto/16 :"):
+            info("Already patched: startup promo webview dialog disabled", indent=1)
+            return
+        # Switch/array payload labels aren't code -- never a valid goto target.
+        labels = [l for l in re.findall(r"^    :(\w+)$", body, re.MULTILINE)
+                  if not l.startswith(("pswitch_data_", "sswitch_data_", "array_"))]
+        if not labels:
+            patch_fail("No labels found in checkShowPromoDialog() -- "
+                       "app version likely doesn't match what this script was derived against.")
+        target = labels[-1]
+        new_body = f"goto/16 :{target}\n\n" + body
+    new_content = content[:m.start()] + head + new_body + tail + content[m.end():]
     with open(path, "w") as f:
         f.write(new_content)
     ok(f"Patched: startup promo webview dialog ('buy Premium Plus' popup) disabled (-> :{target})")
+
+
+# Since 26.6.x, R8 merges checkShowPromoDialog() with ~10 sibling
+# ModalManagerImpl check*() lambdas into ONE synthetic Callable whose call()
+# dispatches on a byte field via packed-switch -- e.g. com/sygic/navi/modal/b
+# in 26.6.2/26.7.2. Jumping from method entry (the pre-merge approach) would
+# hijack every other modal check too, and the method's last label is now the
+# switch's data payload, not code. So instead, scope everything to the promo
+# case's own segment of the method:
+#   start  = right after the last :pswitch_N label / switch instruction that
+#            precedes the debug-log string
+#   target = the first conditional branch after the log call -- the
+#            "promoChecked already?" early-out, i.e. the same "nothing to
+#            show" path (Single.just(<none>)) the old patch jumped to.
+# and insert the goto at the segment start.
+PROMO_SWITCH_RE = re.compile(r"^    (?:packed|sparse)-switch [vp]\d+, :\w+$", re.MULTILINE)
+PROMO_SEGMENT_START_RE = re.compile(
+    r"^    (?::[ps]switch_(?!data_)\w+|(?:packed|sparse)-switch [vp]\d+, :\w+)\n", re.MULTILINE)
+PROMO_FIRST_BRANCH_RE = re.compile(r"^    if-\w+ [vp]\d+(?:, [vp]\d+)?, :(\w+)$", re.MULTILINE)
+
+
+def _patch_promo_switch_case(body):
+    """Returns (new_body, target_label), or (None, None) if already patched."""
+    log_pos = body.find(PROMO_DIALOG_LOG_STRING)
+    starts = [s for s in PROMO_SEGMENT_START_RE.finditer(body) if s.end() <= log_pos]
+    if not starts:
+        patch_fail("checkShowPromoDialog() lives in a switch-dispatched method, but no case label "
+                   "precedes its debug string -- app version likely doesn't match what this script "
+                   "was derived against.")
+    seg_start = starts[-1].end()
+    # Segment ends at the next case label / switch payload, or end of body.
+    nxt = re.compile(r"^    :[ps]switch_\w+$", re.MULTILINE).search(body, log_pos)
+    seg_end = nxt.start() if nxt else len(body)
+    segment = body[seg_start:seg_end]
+    if segment.lstrip().startswith("goto/16 :"):
+        return None, None
+    rel_log = log_pos - seg_start
+    br = PROMO_FIRST_BRANCH_RE.search(segment, rel_log)
+    if not br:
+        patch_fail("No early-out branch found after the checkShowPromoDialog() debug string -- "
+                   "app version likely doesn't match what this script was derived against.")
+    target = br.group(1)
+    tgt = re.search(rf"^    :{re.escape(target)}$", segment, re.MULTILINE)
+    if not tgt or tgt.start() < br.end():
+        patch_fail(f"Early-out label :{target} isn't a forward jump inside the promo case -- "
+                   f"app version likely doesn't match what this script was derived against.")
+    # The goto skips everything in the segment before the target, so every
+    # register the target block reads must already be set before the switch
+    # (the shared prelude) -- otherwise the result fails dex verification.
+    after = segment[tgt.end():]
+    first_insn = next((ln.strip() for ln in after.splitlines()
+                       if ln.strip() and not ln.strip().startswith((":", "."))), "")
+    regs_m = re.match(r"\S+ \{([^}]*)\}", first_insn) or re.match(r"\S+ ([vp]\d+)", first_insn)
+    read_regs = re.findall(r"[vp]\d+", regs_m.group(1)) if regs_m else []
+    if not first_insn.startswith("invoke-static {") or not read_regs:
+        patch_fail(f"Unexpected code at promo early-out :{target} ('{first_insn}') -- "
+                   f"app version likely doesn't match what this script was derived against.")
+    prelude = body[:PROMO_SWITCH_RE.search(body).start()]
+    for reg in read_regs:
+        if not re.search(rf"^    [\w/-]+ {reg}, ", prelude, re.MULTILINE):
+            patch_fail(f"Promo early-out :{target} reads {reg}, which isn't set before the switch -- "
+                       f"jumping there would fail verification.")
+    new_body = body[:seg_start] + f"    goto/16 :{target}\n\n" + body[seg_start:]
+    return new_body, target
 
 
 # ---------------------------------------------------------------------------
@@ -909,9 +992,24 @@ def main():
             if args.debug_menu:
                 try_patch(dex_patch, None, patch_debug_menu, debug_menu=True)
             if args.native_res:
-                try_patch(dex_patch, NATIVE_RES_SMALI_FILE_1,
-                          patch_smali_text, NATIVE_RES_SMALI_FILE_1, NATIVE_RES_OLD_1, NATIVE_RES_NEW_1,
-                          "LowGL$ViewScaling 1080px cap -> 32767")
+                def native_res_scaling():
+                    defined = []
+                    for rel_path in NATIVE_RES_SMALI_FILES_1:
+                        try:
+                            _find_defining_dex(base_path, dex_names, tmp, decompiled, rel_path)
+                            defined.append(rel_path)
+                        except PatchFailed:
+                            pass
+                    if len(defined) != 1:
+                        patch_fail(f"Expected exactly one ViewScaling cap class, found {len(defined)} of "
+                                   f"({', '.join(NATIVE_RES_SMALI_FILES_1)}) -- "
+                                   f"app version likely doesn't match what this script was derived against.")
+                    rel_path = defined[0]
+                    cls = os.path.basename(rel_path)[:-len(".smali")]
+                    dex_patch(rel_path, patch_smali_regex, rel_path, NATIVE_RES_PATTERN_1, NATIVE_RES_REPL_1,
+                              f"{cls} 1080px cap -> 32767")
+
+                try_patch(native_res_scaling)
                 try_patch(dex_patch, NATIVE_RES_SMALI_FILE_2,
                           patch_smali_regex, NATIVE_RES_SMALI_FILE_2, NATIVE_RES_PATTERN_2, NATIVE_RES_REPL_2,
                           "GlSurfaceHolderCallback 1080px cap -> 32767")
